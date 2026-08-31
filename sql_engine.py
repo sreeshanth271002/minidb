@@ -34,7 +34,7 @@ KEYWORDS = {
     "CREATE", "TABLE", "INSERT", "INTO", "VALUES", "SELECT", "FROM",
     "WHERE", "AND", "DELETE", "INTEGER", "TEXT", "REAL",
     "UPDATE", "SET", "ORDER", "BY", "ASC", "DESC", "LIMIT",
-    "COUNT", "SUM", "AVG",
+    "COUNT", "SUM", "AVG", "GROUP",
 }
 
 
@@ -135,12 +135,14 @@ class Parser:
         self.expect("FROM")
         table = self.expect("ID")[1]
         where = self._maybe_parse_where()
+        group_by = self._maybe_parse_group_by()
         order_by = self._maybe_parse_order_by()
         limit = self._maybe_parse_limit()
         self._skip_semicolon()
         return {
             "type": "select", "table": table, "columns": columns,
-            "where": where, "order_by": order_by, "limit": limit,
+            "where": where, "group_by": group_by,
+            "order_by": order_by, "limit": limit,
         }
 
     def _parse_column_list(self):
@@ -172,6 +174,13 @@ class Parser:
             return {"kind": "agg", "func": func, "arg": arg}
         col = self.expect("ID")[1]
         return {"kind": "column", "name": col}
+
+    def _maybe_parse_group_by(self):
+        if self.peek()[0] != "GROUP":
+            return None
+        self.advance()
+        self.expect("BY")
+        return self.expect("ID")[1]
 
     def _maybe_parse_order_by(self):
         if self.peek()[0] != "ORDER":
@@ -310,27 +319,66 @@ class Executor:
     def _exec_select(self, ast):
         table = self.db.get_table(ast["table"])
         rows = [row for _, row in table.scan() if _row_matches(row, ast["where"])]
+        columns = ast["columns"]
+        group_by = ast["group_by"]
 
-        order_by = ast["order_by"]
+        if group_by:
+            projected = self._select_grouped(rows, columns, group_by, ast["order_by"])
+        else:
+            projected = self._select_flat(rows, columns, ast["order_by"])
+
+        if ast["limit"] is not None:
+            projected = projected[:ast["limit"]]
+        return projected
+
+    def _select_flat(self, rows, columns, order_by):
+        """The non-GROUP-BY path: either every row, or one aggregate row."""
         if order_by:
             col, direction = order_by
             rows.sort(key=lambda r: r.get(col), reverse=(direction == "DESC"))
 
-        columns = ast["columns"]
         if columns[0]["kind"] == "star":
-            projected = rows
-        elif any(c["kind"] == "agg" for c in columns):
+            return rows
+        if any(c["kind"] == "agg" for c in columns):
             row_out = {}
             for c in columns:
                 if c["kind"] != "agg":
-                    raise ValueError("cannot mix aggregate and plain columns (no GROUP BY support)")
+                    raise ValueError("cannot mix aggregate and plain columns without GROUP BY")
                 row_out[_agg_label(c)] = _compute_agg(c, rows)
-            projected = [row_out]  # an aggregate query always returns exactly one row
-        else:
-            projected = [{c["name"]: row.get(c["name"]) for c in columns} for row in rows]
+            return [row_out]  # one aggregate over the whole result -> exactly one row
+        return [{c["name"]: row.get(c["name"]) for c in columns} for row in rows]
 
-        if ast["limit"] is not None:
-            projected = projected[:ast["limit"]]
+    def _select_grouped(self, rows, columns, group_by, order_by):
+        """GROUP BY: bucket rows by the group column's value, then aggregate per bucket."""
+        buckets = {}
+        for row in rows:
+            key = row.get(group_by)
+            buckets.setdefault(key, []).append(row)
+
+        projected = []
+        for key, group_rows in buckets.items():
+            row_out = {}
+            for c in columns:
+                if c["kind"] == "agg":
+                    row_out[_agg_label(c)] = _compute_agg(c, group_rows)
+                elif c["kind"] == "column" and c["name"] == group_by:
+                    row_out[c["name"]] = key
+                else:
+                    # e.g. SELECT name, age FROM ... GROUP BY name -- `age` isn't
+                    # well-defined per group without an aggregate wrapped around it,
+                    # so (like real SQL) we reject it rather than silently pick one.
+                    raise ValueError(
+                        f"column '{c.get('name', '*')}' must be the GROUP BY column "
+                        f"or wrapped in COUNT/SUM/AVG"
+                    )
+            projected.append(row_out)
+
+        if order_by:
+            # Note: can only ORDER BY the group column or an agg's own label here
+            # (e.g. 'name'), not an arbitrary aggregate expression like COUNT(*) --
+            # our parser only captures a plain column name for ORDER BY.
+            col, direction = order_by
+            projected.sort(key=lambda r: r.get(col), reverse=(direction == "DESC"))
         return projected
 
     def _exec_update(self, ast):
