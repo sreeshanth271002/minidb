@@ -33,6 +33,8 @@ TOKEN_RE = re.compile("|".join(f"(?P<{name}>{pattern})" for name, pattern in TOK
 KEYWORDS = {
     "CREATE", "TABLE", "INSERT", "INTO", "VALUES", "SELECT", "FROM",
     "WHERE", "AND", "DELETE", "INTEGER", "TEXT", "REAL",
+    "UPDATE", "SET", "ORDER", "BY", "ASC", "DESC", "LIMIT",
+    "COUNT", "SUM", "AVG",
 }
 
 
@@ -86,6 +88,8 @@ class Parser:
             return self.parse_select()
         if kind == "DELETE":
             return self.parse_delete()
+        if kind == "UPDATE":
+            return self.parse_update()
         raise SyntaxError(f"unexpected statement start: {self.peek()}")
 
     def parse_create(self):
@@ -127,12 +131,65 @@ class Parser:
 
     def parse_select(self):
         self.expect("SELECT")
-        self.expect("OP")  # '*' -- we only support SELECT * for simplicity
+        columns = self._parse_column_list()
         self.expect("FROM")
         table = self.expect("ID")[1]
         where = self._maybe_parse_where()
+        order_by = self._maybe_parse_order_by()
+        limit = self._maybe_parse_limit()
         self._skip_semicolon()
-        return {"type": "select", "table": table, "where": where}
+        return {
+            "type": "select", "table": table, "columns": columns,
+            "where": where, "order_by": order_by, "limit": limit,
+        }
+
+    def _parse_column_list(self):
+        """
+        Either '*', or a comma-separated list of plain columns and/or
+        aggregate calls like COUNT(*), SUM(age), AVG(age).
+        Returns a list of dicts: {"kind": "star"} | {"kind": "column", "name": ...}
+        | {"kind": "agg", "func": ..., "arg": ...}
+        """
+        if self.peek() == ("OP", "*"):
+            self.advance()
+            return [{"kind": "star"}]
+        columns = [self._parse_column_item()]
+        while self.peek() == ("OP", ","):
+            self.advance()
+            columns.append(self._parse_column_item())
+        return columns
+
+    def _parse_column_item(self):
+        if self.peek()[0] in ("COUNT", "SUM", "AVG"):
+            func = self.advance()[0]
+            self.expect("OP")  # (
+            if func == "COUNT" and self.peek() == ("OP", "*"):
+                self.advance()
+                arg = "*"
+            else:
+                arg = self.expect("ID")[1]
+            self.expect("OP")  # )
+            return {"kind": "agg", "func": func, "arg": arg}
+        col = self.expect("ID")[1]
+        return {"kind": "column", "name": col}
+
+    def _maybe_parse_order_by(self):
+        if self.peek()[0] != "ORDER":
+            return None
+        self.advance()
+        self.expect("BY")
+        col = self.expect("ID")[1]
+        direction = "ASC"
+        if self.peek()[0] in ("ASC", "DESC"):
+            direction = self.advance()[0]
+        return (col, direction)
+
+    def _maybe_parse_limit(self):
+        if self.peek()[0] != "LIMIT":
+            return None
+        self.advance()
+        n = self.expect("NUMBER")[1]
+        return int(n)
 
     def parse_delete(self):
         self.expect("DELETE")
@@ -141,6 +198,24 @@ class Parser:
         where = self._maybe_parse_where()
         self._skip_semicolon()
         return {"type": "delete", "table": table, "where": where}
+
+    def parse_update(self):
+        self.expect("UPDATE")
+        table = self.expect("ID")[1]
+        self.expect("SET")
+        assignments = [self._parse_assignment()]
+        while self.peek() == ("OP", ","):
+            self.advance()
+            assignments.append(self._parse_assignment())
+        where = self._maybe_parse_where()
+        self._skip_semicolon()
+        return {"type": "update", "table": table, "set": assignments, "where": where}
+
+    def _parse_assignment(self):
+        col = self.expect("ID")[1]
+        self.expect("OP")  # =
+        value = self._parse_literal()
+        return (col, value)
 
     def _maybe_parse_where(self):
         if self.peek()[0] != "WHERE":
@@ -198,6 +273,23 @@ def _row_matches(row, where):
     return all(_OPS[op](row.get(col), val) for col, op, val in where)
 
 
+def _agg_label(c):
+    """The column heading shown for an aggregate, e.g. 'COUNT(*)' or 'SUM(age)'."""
+    if c["func"] == "COUNT":
+        return "COUNT(*)"
+    return f"{c['func']}({c['arg']})"
+
+
+def _compute_agg(c, rows):
+    if c["func"] == "COUNT":
+        return len(rows)
+    values = [row.get(c["arg"]) for row in rows if row.get(c["arg"]) is not None]
+    if c["func"] == "SUM":
+        return sum(values)
+    if c["func"] == "AVG":
+        return sum(values) / len(values) if values else None
+
+
 class Executor:
     def __init__(self, database):
         self.db = database  # a Database instance (see minidb.py)
@@ -218,7 +310,35 @@ class Executor:
     def _exec_select(self, ast):
         table = self.db.get_table(ast["table"])
         rows = [row for _, row in table.scan() if _row_matches(row, ast["where"])]
-        return rows
+
+        order_by = ast["order_by"]
+        if order_by:
+            col, direction = order_by
+            rows.sort(key=lambda r: r.get(col), reverse=(direction == "DESC"))
+
+        columns = ast["columns"]
+        if columns[0]["kind"] == "star":
+            projected = rows
+        elif any(c["kind"] == "agg" for c in columns):
+            row_out = {}
+            for c in columns:
+                if c["kind"] != "agg":
+                    raise ValueError("cannot mix aggregate and plain columns (no GROUP BY support)")
+                row_out[_agg_label(c)] = _compute_agg(c, rows)
+            projected = [row_out]  # an aggregate query always returns exactly one row
+        else:
+            projected = [{c["name"]: row.get(c["name"]) for c in columns} for row in rows]
+
+        if ast["limit"] is not None:
+            projected = projected[:ast["limit"]]
+        return projected
+
+    def _exec_update(self, ast):
+        table = self.db.get_table(ast["table"])
+        matches = [(rowid, row) for rowid, row in table.scan() if _row_matches(row, ast["where"])]
+        for rowid, row in matches:
+            table.update_row(rowid, row, ast["set"])
+        return f"Updated {len(matches)} row(s) in '{ast['table']}'."
 
     def _exec_delete(self, ast):
         table = self.db.get_table(ast["table"])

@@ -111,5 +111,18 @@ class Table:
         """Yield (rowid, row_dict) for every row, in rowid order."""
         return self.tree.scan_all()
 
+    def update_row(self, rowid, row, assignments):
+        """assignments: list of (col_name, new_value). Returns the updated row."""
+        col_types = dict(self.columns)  # e.g. {"id": "INTEGER", "age": "INTEGER"}
+        updated = dict(row)  # copy -- don't mutate the caller's dict in place
+        for col, val in assignments:
+            if col not in col_types:
+                raise ValueError(f"no such column: '{col}'")
+            updated[col] = self._coerce(col_types[col], val)
+        # Same rowid, new value -- the tree's insert() already overwrites
+        # an existing key rather than duplicating it (see _insert_into_leaf).
+        self.tree.insert(rowid, updated)
+        return updated
+
     def delete_rowid(self, rowid):
         return self.tree.delete(rowid)
