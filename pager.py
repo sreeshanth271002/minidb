@@ -34,8 +34,11 @@ class Pager:
             # Reserve page 0 for the header/catalog immediately.
             self.write_page(0, b'')
 
+        self.read_count = 0  # instrumentation: lets us prove the index actually helps
+
     def read_page(self, page_num):
         """Return exactly PAGE_SIZE bytes for the given page."""
+        self.read_count += 1
         if page_num >= self.num_pages:
             raise IndexError(f"page {page_num} does not exist (num_pages={self.num_pages})")
         self.file.seek(page_num * PAGE_SIZE)

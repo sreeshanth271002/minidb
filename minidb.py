@@ -34,6 +34,11 @@ class Database:
         current_root = self.catalog.get_table_meta(name)["root_page"]
         return cached_root != current_root
 
+    def invalidate_table(self, name):
+        """Force the next get_table(name) to rebuild -- used after CREATE INDEX
+        so the cached Table picks up the new index instead of an old one without it."""
+        self._table_cache.pop(name, None)
+
     def execute(self, sql):
         ast = parse_sql(sql)
         return Executor(self).execute(ast)

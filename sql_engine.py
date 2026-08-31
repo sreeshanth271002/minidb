@@ -15,6 +15,7 @@ an AST -> execute the AST) is the same shape a real one uses.
 """
 
 import re
+from index import Index
 
 # ---------------------------------------------------------------------
 # Tokenizer
@@ -35,6 +36,7 @@ KEYWORDS = {
     "WHERE", "AND", "DELETE", "INTEGER", "TEXT", "REAL",
     "UPDATE", "SET", "ORDER", "BY", "ASC", "DESC", "LIMIT",
     "COUNT", "SUM", "AVG", "GROUP",
+    "INDEX", "ON",
 }
 
 
@@ -94,7 +96,12 @@ class Parser:
 
     def parse_create(self):
         self.expect("CREATE")
+        if self.peek()[0] == "INDEX":
+            return self.parse_create_index()
         self.expect("TABLE")
+        return self.parse_create_table()
+
+    def parse_create_table(self):
         table = self.expect("ID")[1]
         self.expect("OP")  # (
         columns = []
@@ -111,6 +118,17 @@ class Parser:
                 raise SyntaxError(f"expected ',' or ')', got {nxt}")
         self._skip_semicolon()
         return {"type": "create_table", "table": table, "columns": columns}
+
+    def parse_create_index(self):
+        self.expect("INDEX")
+        name = self.expect("ID")[1]
+        self.expect("ON")
+        table = self.expect("ID")[1]
+        self.expect("OP")  # (
+        column = self.expect("ID")[1]
+        self.expect("OP")  # )
+        self._skip_semicolon()
+        return {"type": "create_index", "name": name, "table": table, "column": column}
 
     def parse_insert(self):
         self.expect("INSERT")
@@ -307,9 +325,47 @@ class Executor:
         method = getattr(self, f"_exec_{ast['type']}")
         return method(ast)
 
+    def _scan_matches(self, table, where):
+        """
+        Return [(rowid, row), ...] for rows matching `where`.
+
+        Fast path: if the FIRST condition is an equality (`col = val`) on an
+        indexed column, use the index for an O(log n) lookup instead of
+        scanning every row, then apply any remaining conditions to just
+        that smaller set.
+        Fallback: no usable index -- full table scan, as before.
+        """
+        if where:
+            for i, (col, op, val) in enumerate(where):
+                if op == "=" and col in table.indexes:
+                    rowids = table.indexes[col].lookup(val)
+                    remaining = where[:i] + where[i + 1:]
+                    matches = []
+                    for rowid in rowids:
+                        row = table.tree.search(rowid)
+                        if row is not None and _row_matches(row, remaining):
+                            matches.append((rowid, row))
+                    return matches
+        return [(rowid, row) for rowid, row in table.scan() if _row_matches(row, where)]
+
     def _exec_create_table(self, ast):
         self.db.catalog.create_table(ast["table"], ast["columns"])
         return f"Table '{ast['table']}' created."
+
+    def _exec_create_index(self, ast):
+        table = self.db.get_table(ast["table"])  # raises if the table doesn't exist
+        self.db.catalog.create_index(ast["name"], ast["table"], ast["column"])
+
+        # Populate the new index from whatever rows already exist -- an
+        # index created on a non-empty table isn't useful until it reflects
+        # the current data, same as a real CREATE INDEX ... on an existing table.
+        idx_meta = self.db.catalog.get_indexes_for_table(ast["table"])[ast["name"]]
+        new_index = Index(self.db.pager, idx_meta["root_page"], self.db.catalog, ast["name"])
+        for rowid, row in table.scan():
+            new_index.add(row.get(ast["column"]), rowid)
+
+        self.db.invalidate_table(ast["table"])  # next get_table() picks up the new index
+        return f"Index '{ast['name']}' created on {ast['table']}({ast['column']})."
 
     def _exec_insert(self, ast):
         table = self.db.get_table(ast["table"])
@@ -318,7 +374,7 @@ class Executor:
 
     def _exec_select(self, ast):
         table = self.db.get_table(ast["table"])
-        rows = [row for _, row in table.scan() if _row_matches(row, ast["where"])]
+        rows = [row for _, row in self._scan_matches(table, ast["where"])]
         columns = ast["columns"]
         group_by = ast["group_by"]
 
@@ -383,14 +439,14 @@ class Executor:
 
     def _exec_update(self, ast):
         table = self.db.get_table(ast["table"])
-        matches = [(rowid, row) for rowid, row in table.scan() if _row_matches(row, ast["where"])]
+        matches = self._scan_matches(table, ast["where"])
         for rowid, row in matches:
             table.update_row(rowid, row, ast["set"])
         return f"Updated {len(matches)} row(s) in '{ast['table']}'."
 
     def _exec_delete(self, ast):
         table = self.db.get_table(ast["table"])
-        to_delete = [rowid for rowid, row in table.scan() if _row_matches(row, ast["where"])]
-        for rowid in to_delete:
+        matches = self._scan_matches(table, ast["where"])
+        for rowid, row in matches:
             table.delete_rowid(rowid)
-        return f"Deleted {len(to_delete)} row(s) from '{ast['table']}'."
+        return f"Deleted {len(matches)} row(s) from '{ast['table']}'."
