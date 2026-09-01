@@ -25,10 +25,11 @@ MAX_TOOL_TURNS = 6  # safety cap -- stop a confused agent from looping forever
 
 SYSTEM_PROMPT = """You are a database assistant for minidb, a small SQL database.
 
-You have three tools:
+You have four tools:
 - list_tables: see what tables exist
 - describe_table: see a table's columns and any indexes
 - execute_sql: run one SQL statement
+- import_csv: load a CSV file from disk into a brand new table
 
 Rules:
 1. Never guess a table or column name. If you're not sure what exists,
@@ -38,7 +39,10 @@ Rules:
    ORDER BY, LIMIT, and COUNT/SUM/AVG), UPDATE, DELETE. There is no JOIN.
 3. If execute_sql returns an error, don't apologize and stop -- read the
    error message, fix your SQL, and try again.
-4. Once you have the answer, reply to the user in plain language
+4. If the user mentions a CSV file, wants to load/import/upload data, or
+   wants to "chat with" a data file, use import_csv rather than trying to
+   write CREATE TABLE / INSERT statements by hand.
+5. Once you have the answer, reply to the user in plain language
    summarizing the result. Don't just dump raw rows unless they asked
    for raw data specifically.
 """
@@ -75,7 +79,119 @@ TOOLS = [
             "required": ["query"],
         },
     },
+    {
+        "name": "import_csv",
+        "description": (
+            "Import a CSV file from disk into a brand new table. Column "
+            "types (INTEGER, REAL, or TEXT) are inferred automatically "
+            "from the data -- you don't need to know or specify the schema "
+            "yourself. Fails if a table with that name already exists."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the CSV file on disk"},
+                "table_name": {
+                    "type": "string",
+                    "description": "Table name to create. If omitted, inferred from the filename.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
 ]
+
+
+def _looks_like_int(v):
+    try:
+        int(v)
+        return True
+    except ValueError:
+        return False
+
+
+def _looks_like_float(v):
+    try:
+        float(v)
+        return True
+    except ValueError:
+        return False
+
+
+def _infer_column_types(rows, headers):
+    """For each column, check every non-empty value: all ints -> INTEGER,
+    all floats (int check already failed) -> REAL, otherwise -> TEXT."""
+    types = {}
+    for col in headers:
+        values = [row[col] for row in rows if row[col]]
+        if not values:
+            types[col] = "TEXT"
+        elif all(_looks_like_int(v) for v in values):
+            types[col] = "INTEGER"
+        elif all(_looks_like_float(v) for v in values):
+            types[col] = "REAL"
+        else:
+            types[col] = "TEXT"
+    return types
+
+
+def _sanitize_identifier(name):
+    """Turn an arbitrary CSV header/filename into a valid minidb identifier."""
+    import re
+    name = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+    if not name or name[0].isdigit():
+        name = f"col_{name}"
+    from sql_engine import KEYWORDS  # avoid colliding with a reserved word like ORDER
+    if name.upper() in KEYWORDS:
+        name = name + "_"
+    return name
+
+
+def _import_csv(db, path, table_name=None):
+    import csv
+    import os
+
+    if not os.path.exists(path):
+        raise ValueError(f"file not found: {path}")
+
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        headers = reader.fieldnames
+        if not headers:
+            raise ValueError("CSV has no header row")
+        rows = list(reader)
+    if not rows:
+        raise ValueError("CSV has a header but no data rows")
+
+    if not table_name:
+        table_name = _sanitize_identifier(os.path.splitext(os.path.basename(path))[0])
+
+    col_types = _infer_column_types(rows, headers)
+    safe_headers = [_sanitize_identifier(h) for h in headers]
+
+    # Build and run the CREATE TABLE through normal SQL -- this part is
+    # simple, fixed-shape text (just identifiers and type names), so there's
+    # no quoting risk here the way there would be with arbitrary row data.
+    columns_sql = ", ".join(f"{sh} {col_types[h]}" for h, sh in zip(headers, safe_headers))
+    db.execute(f"CREATE TABLE {table_name} ({columns_sql});")
+
+    # For the actual DATA, skip the SQL text/parser entirely and call
+    # Table.insert() directly -- sidesteps quote-escaping arbitrary CSV
+    # content (e.g. a name like O'Brien) altogether. minidb has no NULL,
+    # so an empty cell becomes 0 (numeric columns) or "" (text columns).
+    table = db.get_table(table_name)
+    for row in rows:
+        values = [
+            (row[h] if row[h] else (0 if col_types[h] in ("INTEGER", "REAL") else ""))
+            for h in headers
+        ]
+        table.insert(values)
+
+    return {
+        "table": table_name,
+        "columns": [{"name": sh, "type": col_types[h]} for h, sh in zip(headers, safe_headers)],
+        "rows_imported": len(rows),
+    }
 
 
 def dispatch_tool(db, name, tool_input):
@@ -104,6 +220,9 @@ def dispatch_tool(db, name, tool_input):
             if isinstance(result, list):
                 return {"rows": result, "row_count": len(result)}
             return {"message": result}  # e.g. "Inserted rowid 3 into 'users'."
+
+        if name == "import_csv":
+            return _import_csv(db, tool_input["path"], tool_input.get("table_name"))
 
         return {"error": f"unknown tool: {name}"}
 
